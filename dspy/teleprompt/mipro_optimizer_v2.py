@@ -56,6 +56,25 @@ BLUE = "\033[94m"
 BOLD = "\033[1m"
 ENDC = "\033[0m"  # Resets the color to default
 
+# A full validation evaluation is only allowed to drive prompt selection when
+# at least this fraction of slots settled with a real result. Below it, the
+# mean is dominated by failure placeholders and the optimizer reverts to the
+# previous accepted round instead of selecting on the down-shifted score.
+MIN_FULL_EVAL_COVERAGE = 0.8
+
+
+def _eval_coverage(eval_result: Any) -> float:
+    """Extract a numeric coverage from an evaluation result.
+
+    ``Evaluate`` returns an ``EvaluationResult`` with a ``coverage`` field.
+    Mocked or legacy result objects without a numeric coverage are treated as
+    fully covered so the gate stays out of the way of non-MIPRO callers.
+    """
+    coverage = getattr(eval_result, "coverage", None)
+    if isinstance(coverage, (int, float)) and not isinstance(coverage, bool):
+        return float(coverage)
+    return 1.0
+
 
 class MIPROv2(Teleprompter):
     def __init__(
@@ -76,11 +95,16 @@ class MIPROv2(Teleprompter):
         track_stats: bool = True,
         log_dir: str | None = None,
         metric_threshold: float | None = None,
+        min_full_eval_coverage: float = MIN_FULL_EVAL_COVERAGE,
     ):
         # Validate 'auto' parameter
         allowed_modes = {None, "light", "medium", "heavy"}
         if auto not in allowed_modes:
             raise ValueError(f"Invalid value for auto: {auto}. Must be one of {allowed_modes}.")
+        if not 0.0 < min_full_eval_coverage <= 1.0:
+            raise ValueError(
+                f"min_full_eval_coverage must be in (0, 1], got {min_full_eval_coverage}."
+            )
         self.auto = auto
         self.num_fewshot_candidates = num_candidates
         self.num_instruct_candidates = num_candidates
@@ -100,6 +124,7 @@ class MIPROv2(Teleprompter):
         self.num_threads = num_threads
         self.max_errors = max_errors
         self.metric_threshold = metric_threshold
+        self.min_full_eval_coverage = min_full_eval_coverage
         self.seed = seed
         self.rng = None
 
@@ -127,6 +152,7 @@ class MIPROv2(Teleprompter):
         fewshot_aware_proposer: bool = True,
         requires_permission_to_run: bool | None = None, # deprecated
         provide_traceback: bool | None = None,
+        min_full_eval_coverage: float | None = None,
     ) -> Any:
         if requires_permission_to_run == False:
             logger.warning(
@@ -140,6 +166,16 @@ class MIPROv2(Teleprompter):
             if self.max_errors is not None
             else dspy.settings.max_errors
         )
+        effective_min_full_eval_coverage = (
+            self.min_full_eval_coverage
+            if min_full_eval_coverage is None
+            else min_full_eval_coverage
+        )
+        if not 0.0 < effective_min_full_eval_coverage <= 1.0:
+            raise ValueError(
+                "min_full_eval_coverage must be in (0, 1], "
+                f"got {effective_min_full_eval_coverage}."
+            )
 
         effective_max_bootstrapped_demos = (
             max_bootstrapped_demos if max_bootstrapped_demos is not None else self.max_bootstrapped_demos
@@ -270,6 +306,7 @@ class MIPROv2(Teleprompter):
                 minibatch_size,
                 minibatch_full_eval_steps,
                 seed,
+                effective_min_full_eval_coverage,
             )
 
         return best_program
@@ -516,6 +553,7 @@ class MIPROv2(Teleprompter):
         minibatch_size: int,
         minibatch_full_eval_steps: int,
         seed: int,
+        min_full_eval_coverage: float = MIN_FULL_EVAL_COVERAGE,
     ) -> Any | None:
         optuna = _import_optuna()
 
@@ -535,8 +573,19 @@ class MIPROv2(Teleprompter):
         )
         logger.info(f"== Trial {1} / {adjusted_num_trials} - Full Evaluation of Default Program ==")
 
-        default_score = eval_candidate_program(len(valset), valset, program, evaluate, self.rng).score
-        logger.info(f"Default program score: {default_score}\n")
+        default_eval_result = eval_candidate_program(len(valset), valset, program, evaluate, self.rng)
+        default_score = default_eval_result.score
+        default_coverage = _eval_coverage(default_eval_result)
+        if default_coverage < min_full_eval_coverage:
+            logger.warning(
+                "Default program full evaluation covered only %.1f%% of the validation set "
+                "(threshold %.0f%%); the initial program stays as the fallback round.",
+                100 * default_coverage,
+                100 * min_full_eval_coverage,
+            )
+        logger.info(
+            f"Default program score: {default_score} (coverage {default_coverage:.0%})\n"
+        )
 
         trial_logs = {}
         trial_logs[1] = {}
@@ -585,11 +634,29 @@ class MIPROv2(Teleprompter):
 
             # Evaluate the candidate program (on minibatch if minibatch=True)
             batch_size = minibatch_size if minibatch else len(valset)
-            score = eval_candidate_program(batch_size, valset, candidate_program, evaluate, self.rng).score
+            eval_result = eval_candidate_program(batch_size, valset, candidate_program, evaluate, self.rng)
+            score = eval_result.score
+            coverage = _eval_coverage(eval_result)
+            is_full_eval = batch_size >= len(valset)
+            coverage_accepted = (not is_full_eval) or coverage >= min_full_eval_coverage
             total_eval_calls += batch_size
 
             # Update best score and program
-            if not minibatch and score > best_score:
+            if is_full_eval and not coverage_accepted:
+                # The full score is dominated by failure placeholders, so it must
+                # not decide the prompt: revert to the previous accepted round.
+                logger.warning(
+                    "Trial %s full evaluation covered only %.1f%% of %s examples "
+                    "(threshold %.0f%%); rejecting score %.2f and reverting to the "
+                    "previous best round (score %.2f).",
+                    trial_num,
+                    100 * coverage,
+                    len(valset),
+                    100 * min_full_eval_coverage,
+                    score,
+                    best_score,
+                )
+            elif not minibatch and score > best_score:
                 best_score = score
                 best_program = candidate_program.deepcopy()
                 logger.info(f"{GREEN}Best full score so far!{ENDC} Score: {score}")
@@ -651,6 +718,7 @@ class MIPROv2(Teleprompter):
                     study,
                     instruction_candidates,
                     demo_candidates,
+                    min_full_eval_coverage,
                 )
 
             return score
@@ -813,6 +881,7 @@ class MIPROv2(Teleprompter):
         study: "optuna.Study",
         instruction_candidates: list,
         demo_candidates: list,
+        min_full_eval_coverage: float = MIN_FULL_EVAL_COVERAGE,
     ):
         optuna = _import_optuna()
 
@@ -823,7 +892,11 @@ class MIPROv2(Teleprompter):
             param_score_dict, fully_evaled_param_combos
         )
         logger.info(f"Doing full eval on next top averaging program (Avg Score: {mean_score}) from minibatch trials...")
-        full_eval_score = eval_candidate_program(len(valset), valset, highest_mean_program, evaluate, self.rng).score
+        full_eval_result = eval_candidate_program(
+            len(valset), valset, highest_mean_program, evaluate, self.rng
+        )
+        full_eval_score = full_eval_result.score
+        full_eval_coverage = _eval_coverage(full_eval_result)
         score_data.append({"score": full_eval_score, "program": highest_mean_program, "full_eval": True})
 
         # Log full eval as a trial so that optuna can learn from the new results
@@ -851,8 +924,23 @@ class MIPROv2(Teleprompter):
         trial_logs[trial_num + 1]["full_eval_program"] = highest_mean_program
         trial_logs[trial_num + 1]["full_eval_score"] = full_eval_score
 
-        # Update best score and program if necessary
-        if full_eval_score > best_score:
+        # Update best score and program only when the full evaluation has enough
+        # settled slots to be representative. Below the coverage threshold the
+        # score is dragged down by failure placeholders, so revert to the previous
+        # accepted round instead of selecting this prompt.
+        if full_eval_coverage < min_full_eval_coverage:
+            logger.warning(
+                "Full evaluation at trial %s covered only %.1f%% of %s examples "
+                "(threshold %.0f%%); rejecting score %.2f and reverting to the "
+                "previous best round (score %.2f).",
+                trial_num + 1,
+                100 * full_eval_coverage,
+                len(valset),
+                100 * min_full_eval_coverage,
+                full_eval_score,
+                best_score,
+            )
+        elif full_eval_score > best_score:
             logger.info(f"{GREEN}New best full eval score!{ENDC} Score: {full_eval_score}")
             best_score = full_eval_score
             best_program = highest_mean_program.deepcopy()

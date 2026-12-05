@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from enum import Enum
 from types import FrameType
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 import tqdm
 
@@ -19,7 +19,7 @@ from dspy.utils.callback_context import _bind_active_call_id
 
 T = TypeVar("T")
 R = TypeVar("R")
-_WorkerResult = tuple[int, R | Exception | Literal["cancelled"] | None]
+_WorkerResult = tuple[int, R | Exception | str | None]
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,66 @@ class _ResultState(Enum):
 
 
 _UNSET = _ResultState.UNSET
+
+# Returned by a worker that lost its attempt before entering the user function
+# (its slot was abandoned in favor of a resubmitted attempt).
+_STALE_ATTEMPT = "stale_attempt"
+
+
+class _SlotState(Enum):
+    # The authoritative attempt is running (or about to enter the user function).
+    RUNNING = "running"
+    # The running attempt timed out and was explicitly abandoned; a resubmitted
+    # attempt with a new generation is now authoritative.
+    RETRYING = "retrying"
+    # The slot has its single definitive outcome; nothing may change it.
+    FINALIZED = "finalized"
+
+
+class _SlotStateHolder:
+    """Forward-only state machine for one input index, guarded by a lock.
+
+    A slot advances ``RUNNING -> RETRYING -> FINALIZED`` when a straggler is
+    resubmitted, or ``RUNNING -> FINALIZED`` on the first attempt. Each
+    submitted attempt carries a generation; only the attempt matching
+    ``generation`` may claim the worker entry and settle the slot. Outcomes from
+    abandoned (stale) attempts are discarded instead of racing for the slot.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.state = _SlotState.RUNNING
+        self.generation = 0
+
+    def claim(self, generation: int) -> bool:
+        """Worker entry guard: whether this attempt is still authoritative."""
+        with self.lock:
+            return self.state is not _SlotState.FINALIZED and generation == self.generation
+
+    def abandon(self) -> int | None:
+        """Mark the current RUNNING attempt abandoned and advance generation.
+
+        Returns the new authoritative generation for the resubmitted attempt, or
+        ``None`` if the slot cannot be resubmitted (already retrying/finalized).
+        """
+        with self.lock:
+            if self.state is not _SlotState.RUNNING:
+                return None
+            self.state = _SlotState.RETRYING
+            self.generation += 1
+            return self.generation
+
+    def settle(self, generation: int) -> bool:
+        """Finalize the slot with this attempt's outcome.
+
+        Returns ``True`` when the caller's attempt is the authoritative one and
+        the slot was finalized; ``False`` for stale/duplicate attempts.
+        """
+        with self.lock:
+            if self.state is _SlotState.FINALIZED or generation != self.generation:
+                return False
+            self.state = _SlotState.FINALIZED
+            return True
 
 
 class ParallelExecutor:
@@ -81,10 +141,6 @@ class ParallelExecutor:
             try:
                 return user_function(item)
             except Exception as e:
-                with self.error_lock:
-                    self.error_count += 1
-                    if self.error_count >= self.max_errors:
-                        self.cancel_jobs.set()
                 if self.provide_traceback:
                     logger.error(f"Error for {item}: {e}\n{traceback.format_exc()}")
                 else:
@@ -92,6 +148,20 @@ class ParallelExecutor:
                 return e
 
         return safe_func
+
+    def _record_failure(self, idx: int, exception: Exception) -> None:
+        """Record the single definitive failure of a finalized slot.
+
+        Error accounting happens only when an authoritative attempt settles a
+        slot, so exceptions from abandoned (stale) resubmission attempts never
+        inflate the error count or trip ``max_errors``.
+        """
+        with self.error_lock:
+            self.error_count += 1
+            self.failed_indices.append(idx)
+            self.exceptions_map[idx] = exception
+            if self.error_count >= self.max_errors:
+                self.cancel_jobs.set()
 
     def _execute_sequential(self, function: Callable[[T], R], data: Collection[T]) -> list[R | None]:
         """Execute items sequentially on the main thread."""
@@ -130,18 +200,32 @@ class ParallelExecutor:
         safe_function = self._wrap_function(function)
         results: list[R | _ResultState | None] = [_UNSET] * len(data)
         job_cancelled = "cancelled"
+        stale_attempt = _STALE_ATTEMPT
+
+        # One forward-only state machine per input index. The slot decides, once,
+        # which attempt is authoritative; late outcomes from abandoned attempts
+        # are discarded instead of racing for the slot or double-counting.
+        slots = [_SlotStateHolder() for _ in data]
 
         # We resubmit at most once per item.
         start_time_map: dict[int, float] = {}
         start_time_lock = threading.Lock()
-        resubmitted: set[Future[_WorkerResult[R]]] = set()
 
         # This is the worker function each thread will run.
         def worker(
-            parent_overrides: dict[str, Any], submission_id: int, index: int, item: T
+            parent_overrides: dict[str, Any],
+            submission_id: int,
+            index: int,
+            item: T,
+            slot: _SlotStateHolder,
+            generation: int,
         ) -> _WorkerResult[R]:
             if self.cancel_jobs.is_set():
                 return index, job_cancelled
+            # Entry guard: a worker only enters the user function when its own
+            # attempt is still the authoritative one for the slot.
+            if not slot.claim(generation):
+                return index, stale_attempt
             # Record actual start time
             with start_time_lock:
                 start_time_map[submission_id] = time.time()
@@ -189,13 +273,23 @@ class ParallelExecutor:
             with interrupt_manager():
                 parent_overrides = thread_local_overrides.get().copy()
 
-                futures_map: dict[Future[_WorkerResult[R]], tuple[int, int, T]] = {}
+                # future -> (submission_id, index, attempt generation, item)
+                futures_map: dict[Future[_WorkerResult[R]], tuple[int, int, int, T]] = {}
                 futures_set: set[Future[_WorkerResult[R]]] = set()
                 submission_counter = 0
 
                 for idx, item in enumerate(data):
-                    f = executor.submit(worker, parent_overrides, submission_counter, idx, item)
-                    futures_map[f] = (submission_counter, idx, item)
+                    slot = slots[idx]
+                    f = executor.submit(
+                        worker,
+                        parent_overrides,
+                        submission_counter,
+                        idx,
+                        item,
+                        slot,
+                        slot.generation,
+                    )
+                    futures_map[f] = (submission_counter, idx, slot.generation, item)
                     futures_set.add(f)
                     submission_counter += 1
 
@@ -206,62 +300,88 @@ class ParallelExecutor:
                     file=sys.stdout,
                 )
 
-                def all_done() -> bool:
-                    return all(result is not _UNSET for result in results)
-
                 while futures_set and not self.cancel_jobs.is_set():
-                    if all_done():
-                        break
                     done, not_done = wait(futures_set, timeout=1, return_when=FIRST_COMPLETED)
                     for f in done:
                         futures_set.remove(f)
                         try:
                             index, outcome = f.result()
                         except Exception:
-                            pass
+                            logger.exception("Parallel worker raised an unexpected exception")
+                            continue
                         else:
-                            if outcome != job_cancelled and results[index] is _UNSET:
-                                # Restore R after excluding the cancellation marker; ty otherwise
-                                # infers a narrower R incompatible with the invariant results list.
-                                self._process_outcome(results, index, cast(R | Exception | None, outcome))
-
-                            self._report_progress(pbar, results, len(data))
-
-                    if all_done():
-                        break
+                            if outcome == job_cancelled or outcome == stale_attempt:
+                                continue
+                            _, index, generation, _item = futures_map[f]
+                            slot = slots[index]
+                            if slot.settle(generation):
+                                # This is the single authoritative verdict for
+                                # the slot; an exception finalizes it as failure.
+                                # Restore R after excluding markers; ty otherwise
+                                # infers a narrower R incompatible with results.
+                                self._process_outcome(
+                                    results, index, cast(R | Exception | None, outcome)
+                                )
+                                self._report_progress(pbar, results, len(data))
 
                     # Check stragglers if few remain
-                    if 0 < self.timeout and len(not_done) <= self.straggler_limit:
+                    if (
+                        0 < self.timeout
+                        and not self.cancel_jobs.is_set()
+                        and len(not_done) <= self.straggler_limit
+                    ):
                         now = time.time()
                         for f in list(not_done):
-                            if f not in resubmitted:
-                                sid, idx, item = futures_map[f]
-                                with start_time_lock:
-                                    st = start_time_map.get(sid, None)
-                                if st and (now - st) >= self.timeout:
-                                    resubmitted.add(f)
-                                    try:
-                                        nf = executor.submit(
-                                            worker,
-                                            parent_overrides,
-                                            submission_counter,
-                                            idx,
-                                            item,
-                                        )
-                                    except RuntimeError:
-                                        # The pool is shutting down (e.g. interpreter
-                                        # teardown on long evals). Resubmission is
-                                        # best-effort: skip it rather than crash the
-                                        # whole evaluation with "cannot schedule new
-                                        # futures after shutdown".
-                                        continue
-                                    # Mark the resubmission itself as already
-                                    # resubmitted so we honor "at most once per item"
-                                    # even if it later becomes a straggler too.
-                                    resubmitted.add(nf)
-                                    futures_map[nf] = (submission_counter, idx, item)
-                                    futures_set.add(nf)
-                                    submission_counter += 1
+                            if f not in futures_map:
+                                continue
+                            submission_id, idx, generation, item = futures_map[f]
+                            slot = slots[idx]
+                            # Only the authoritative RUNNING attempt is eligible;
+                            # the state transition below enforces at most one
+                            # resubmission per sample.
+                            if slot.state is not _SlotState.RUNNING or generation != slot.generation:
+                                continue
+                            with start_time_lock:
+                                started_at = start_time_map.get(submission_id)
+                            if started_at is None or (now - started_at) < self.timeout:
+                                continue
+                            # Mark the original attempt abandoned BEFORE submitting
+                            # the replacement so its late outcome is void.
+                            new_generation = slot.abandon()
+                            if new_generation is None:
+                                continue
+                            logger.info(
+                                "Straggler at index %s ran for %.1fs (timeout %.1fs); "
+                                "abandoning attempt %s and resubmitting once.",
+                                idx,
+                                now - started_at,
+                                self.timeout,
+                                generation,
+                            )
+                            try:
+                                nf = executor.submit(
+                                    worker,
+                                    parent_overrides,
+                                    submission_counter,
+                                    idx,
+                                    item,
+                                    slot,
+                                    new_generation,
+                                )
+                            except RuntimeError:
+                                # The pool is shutting down (e.g. interpreter
+                                # teardown on long evals). Resubmission is
+                                # best-effort: the slot settles as a failure via
+                                # the returned None rather than crashing the eval.
+                                logger.warning(
+                                    "Could not resubmit straggler at index %s: "
+                                    "the executor is shutting down.",
+                                    idx,
+                                )
+                                continue
+                            futures_map[nf] = (submission_counter, idx, new_generation, item)
+                            futures_set.add(nf)
+                            submission_counter += 1
 
                 pbar.close()
 
@@ -280,9 +400,7 @@ class ParallelExecutor:
     ) -> None:
         """Store a single outcome and track errors."""
         if isinstance(outcome, Exception):
-            with self.error_lock:
-                self.failed_indices.append(idx)
-                self.exceptions_map[idx] = outcome
+            self._record_failure(idx, outcome)
         else:
             results[idx] = outcome
 

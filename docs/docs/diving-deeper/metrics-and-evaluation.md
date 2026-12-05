@@ -48,6 +48,12 @@ When the metric raises (or returns `None`), `Evaluate` substitutes `failure_scor
 
 `.score` is the aggregate (percent of `True` for booleans, mean for floats and `Prediction.score`), `.results` is the list of `(example, prediction, score)` triples. The legacy `return_outputs` / `return_all_scores` constructor kwargs were removed; passing them now raises `ValueError` with a migration message. One return shape means downstream code doesn’t have to switch on which keyword the caller used.
 
+### 11. Straggler resubmission finalizes exactly one slot per example
+
+When a tail task runs longer than `timeout` (only while at most `straggler_limit` tasks remain), `ParallelExecutor` resubmits it once. Each input index owns a forward-only state machine (`RUNNING → RETRYING → FINALIZED`) with an attempt generation: the original attempt is marked abandoned before the replacement is submitted, a worker checks the slot generation before entering the user function, and only the authoritative attempt may settle the slot. An exception from that attempt finalizes the slot as a failure and is recorded once in `failed_indices` / `exceptions_map`; late outcomes from the abandoned attempt are discarded, so a sample can no longer be both failed and successful.
+
+`Evaluate` aggregates by these finalized slots: every index keeps one denominator position, and a failed slot contributes `failure_score` (default `0.0`) exactly as before. `EvaluationResult.coverage` is the fraction of slots that settled with a real result (`1.0` when every example succeeded). MIPROv2 full-evaluation selection checks this coverage before choosing a prompt: if it is below `min_full_eval_coverage` (default `0.8`), that round score is treated as unrepresentative and the optimizer reverts to the previous accepted best program instead of selecting on failure-placeholder-dragged scores. Set `timeout=0` to disable straggler resubmission entirely.
+
 ## API walkthrough
 
 Grouped by what you’re trying to do.
@@ -104,7 +110,7 @@ Keyword-only constructor. `metric` can be passed here or deferred to the call. `
 Submits `(program, example)` pairs to a `ParallelExecutor`. Each worker re-applies the parent’s `thread_local_overrides` and runs `program(**example.inputs())`, then calls the metric with `(example, prediction)`. The aggregate becomes `.score`: percent of `True` for boolean returns, mean for float returns, mean of `score` for `Prediction` returns. Per-example results land in `.results` as `(example, prediction, score)` triples.
 
 **`dspy.evaluate.EvaluationResult`**
-A `dspy.Prediction` subclass with two fields: `.score` (aggregate) and `.results` (list of triples). `repr` shows the score and the result count rather than dumping the full list, so logging an `EvaluationResult` doesn’t print a megabyte of output.
+A `dspy.Prediction` subclass with `.score` (aggregate), `.results` (list of triples), and `.coverage` (fraction of slots that settled with a real result). `repr` shows the score and the result count rather than dumping the full list, so logging an `EvaluationResult` doesn’t print a megabyte of output.
 
 ## Cross-links
 

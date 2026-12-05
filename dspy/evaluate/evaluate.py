@@ -54,8 +54,17 @@ class EvaluationResult(Prediction):
     - results: a list of (example, prediction, score) tuples for each example in devset
     """
 
-    def __init__(self, score: float, results: list[tuple["dspy.Example", "dspy.Example", Any]]):
-        super().__init__(score=score, results=results)
+    def __init__(
+        self,
+        score: float,
+        results: list[tuple["dspy.Example", "dspy.Example", Any]],
+        coverage: float = 1.0,
+    ):
+        # ``coverage`` is the fraction of devset slots that settled with a real
+        # result. Slots that ended in an exception are aggregated with
+        # ``failure_score`` but stay in the denominator; callers (e.g. MIPROv2)
+        # use coverage to decide whether a full-eval score is trustworthy.
+        super().__init__(score=score, results=results, coverage=coverage)
 
     def __repr__(self):
         return f"EvaluationResult(score={self.score}, results=<list of {len(self.results)} results>)"
@@ -191,11 +200,23 @@ class Evaluate:
         results = executor.execute(process_item, devset)
         assert len(devset) == len(results)
 
+        # The executor returns one entry per input slot: a (prediction, score)
+        # tuple for a finalized success and ``None`` for a slot whose
+        # authoritative attempt raised. Coverage counts the settled real
+        # results; failed slots are still scored with ``failure_score`` below
+        # and remain in the denominator.
+        coverage = sum(result is not None for result in results) / len(devset)
         results = [((dspy.Prediction(), self.failure_score) if r is None else r) for r in results]
         results = [(example, prediction, score) for example, (prediction, score) in zip(devset, results, strict=False)]
         ncorrect, ntotal = sum(score for *_, score in results), len(devset)
 
         logger.info(f"Average Metric: {ncorrect} / {ntotal} ({round(100 * ncorrect / ntotal, 1)}%)")
+        if coverage < 1.0:
+            logger.info(
+                f"Evaluation coverage: {round(100 * coverage, 1)}% "
+                f"({int(coverage * ntotal)} / {ntotal} settled with a result; "
+                f"failures scored with failure_score={self.failure_score})"
+            )
 
         if display_table:
             if importlib.util.find_spec("pandas") is not None:
@@ -239,6 +260,7 @@ class Evaluate:
         return EvaluationResult(
             score=round(100 * ncorrect / ntotal, 2),
             results=results,
+            coverage=coverage,
         )
 
     @staticmethod
