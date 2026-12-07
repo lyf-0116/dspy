@@ -370,22 +370,24 @@ class Adapter:
                     inputs_copy[name] = inputs_copy[name]._remap_fields(fallback_names)
 
         # If the signature and inputs have conversation history, we need to format the conversation history and
-        # remove the history field from the signature.
+        # remove the history field from the signature. History is rendered out-of-band as user/assistant turns,
+        # so it must not be advertised as a field in the system prompt, demos, or the current user message.
         history_field_name = self._get_history_field_name(signature)
         if history_field_name:
-            # In order to format the conversation history, we need to remove the history field from the signature.
-            signature_without_history = signature.delete(history_field_name)
+            signature_for_prompt = signature.delete(history_field_name)
             conversation_history = self.format_conversation_history(
-                signature_without_history,
+                signature_for_prompt,
                 history_field_name,
                 inputs_copy,
             )
+        else:
+            signature_for_prompt = signature
 
         messages = []
-        system_message = self.format_system_message(signature)
-        messages.extend(self.format_demos(signature, demos))
+        system_message = self.format_system_message(signature_for_prompt)
+        messages.extend(self.format_demos(signature_for_prompt, demos))
         content = self.format_user_message_content(
-            signature_without_history if history_field_name else signature, inputs_copy, main_request=True
+            signature_for_prompt, inputs_copy, main_request=True
         )
         if history_field_name:
             messages.extend(conversation_history)
@@ -505,9 +507,14 @@ class Adapter:
         Returns:
             A list of multiturn lm15 messages.
         """
-        complete_demos = []
-        incomplete_demos = []
+        # `format` already passes the history-less signature, but direct callers may not. History can only be
+        # rendered as separate conversation turns, never as a demo field, so exclude it here as well.
+        history_field_name = self._get_history_field_name(signature)
+        if history_field_name:
+            signature = signature.delete(history_field_name)
 
+        incomplete_demo_prefix = "This is an example of the task, though some input or output fields are not supplied."
+        messages = []
         for demo in demos:
             # Check if all fields are present and not None
             is_complete = all(k in demo and demo[k] is not None for k in signature.fields)
@@ -517,25 +524,18 @@ class Adapter:
             has_output = any(k in demo for k in signature.output_fields)
 
             if is_complete:
-                complete_demos.append(demo)
+                messages.append(user_message(self.format_user_message_content(signature, demo)))
+                messages.append(Message.assistant(self.format_assistant_message_content(
+                    signature, demo, missing_field_message="Not supplied for this conversation history message. "
+                )))
             elif has_input and has_output:
                 # We only keep incomplete demos that have at least one input and one output field
-                incomplete_demos.append(demo)
-
-        messages = []
-
-        incomplete_demo_prefix = "This is an example of the task, though some input or output fields are not supplied."
-        for demo in incomplete_demos:
-            messages.append(user_message(self.format_user_message_content(signature, demo, prefix=incomplete_demo_prefix)))
-            messages.append(Message.assistant(self.format_assistant_message_content(
-                signature, demo, missing_field_message="Not supplied for this particular example. "
-            )))
-
-        for demo in complete_demos:
-            messages.append(user_message(self.format_user_message_content(signature, demo)))
-            messages.append(Message.assistant(self.format_assistant_message_content(
-                signature, demo, missing_field_message="Not supplied for this conversation history message. "
-            )))
+                messages.append(user_message(self.format_user_message_content(
+                    signature, demo, prefix=incomplete_demo_prefix
+                )))
+                messages.append(Message.assistant(self.format_assistant_message_content(
+                    signature, demo, missing_field_message="Not supplied for this particular example. "
+                )))
 
         return messages
 

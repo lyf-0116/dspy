@@ -1019,6 +1019,36 @@ def test_trace_size_limit():
     assert len(dspy.settings.trace) == 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_trace_records_caller_inputs_and_snapshots_history(asynchronous):
+    class ConversationSignature(dspy.Signature):
+        history: dspy.History = dspy.InputField()
+        question: str = dspy.InputField()
+        language: str = dspy.InputField(default="English")
+        answer: str = dspy.OutputField()
+
+    history = dspy.History(messages=[])
+    program = Predict(ConversationSignature)
+    lm = DummyLM([{"answer": f"answer-{index}"} for index in range(12)])
+
+    with dspy.context(lm=lm, trace=[]):
+        for index in range(12):
+            if asynchronous:
+                await program.acall(question=f"question-{index}", history=history)
+            else:
+                program(question=f"question-{index}", history=history)
+            history.messages.append({"question": f"question-{index}", "answer": f"answer-{index}"})
+
+        traced_inputs = [inputs for _, inputs, _ in dspy.settings.trace]
+
+    assert [len(inputs["history"].messages) for inputs in traced_inputs] == list(range(12))
+    assert traced_inputs[0]["history"].messages == []
+    assert traced_inputs[1]["history"].messages == [{"question": "question-0", "answer": "answer-0"}]
+    assert [inputs["question"] for inputs in traced_inputs] == [f"question-{index}" for index in range(12)]
+    assert all("language" not in inputs for inputs in traced_inputs)
+
+
 def test_disable_trace():
     program = Predict("question -> answer")
     dspy.configure(lm=DummyLM([{"answer": "Paris"}]), trace=None)

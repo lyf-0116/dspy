@@ -24,6 +24,20 @@ logger = logging.getLogger(__name__)
 UNSAFE_LM_STATE_KEYS = {"api_base", "base_url", "model_list"}
 
 
+def _snapshot_trace_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Copy caller-owned History containers so later turns cannot rewrite earlier trace inputs."""
+    from dspy.adapters.types import History
+
+    snapshot = {}
+    for name, value in inputs.items():
+        if isinstance(value, History):
+            # Preserve arbitrary leaf values, including objects that do not support deepcopy.
+            snapshot[name] = value.model_copy(update={"messages": [dict(message) for message in value.messages]})
+        else:
+            snapshot[name] = value
+    return snapshot
+
+
 def _sanitize_lm_state(lm_state: dict, allow_unsafe_lm_state: bool) -> dict:
     if allow_unsafe_lm_state:
         return lm_state
@@ -194,6 +208,10 @@ class Predict(Module, Parameter):
                 # to the lm kwargs.
                 config["prediction"] = kwargs.pop("prediction")
 
+        # Keep the trace at the caller-visible input boundary, before defaults are materialized. Snapshot History
+        # containers so later conversation appends cannot rewrite an earlier recorded prompt.
+        trace_inputs = _snapshot_trace_inputs(kwargs)
+
         # Populate default values for missing input fields.
         for k, v in signature.input_fields.items():
             if k not in kwargs and v.default is not PydanticUndefined:
@@ -240,15 +258,15 @@ class Predict(Module, Parameter):
                 present,
                 missing,
             )
-        return lm, config, signature, demos, kwargs
+        return lm, config, signature, demos, kwargs, trace_inputs
 
-    def _forward_postprocess(self, completions, signature, **kwargs):
+    def _forward_postprocess(self, completions, signature, _trace_inputs=None, **kwargs):
         pred = Prediction.from_completions(completions, signature=signature)
         if kwargs.pop("_trace", True) and settings.trace is not None and settings.max_trace_size > 0:
             trace = settings.trace
             if len(trace) >= settings.max_trace_size:
                 trace.pop(0)
-            trace.append((self, {**kwargs}, pred))
+            trace.append((self, _trace_inputs if _trace_inputs is not None else _snapshot_trace_inputs(kwargs), pred))
         return pred
 
     def _should_stream(self):
@@ -260,7 +278,7 @@ class Predict(Module, Parameter):
         return should_stream
 
     def forward(self, **kwargs):
-        lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
+        lm, config, signature, demos, kwargs, trace_inputs = self._forward_preprocess(**kwargs)
 
         adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
 
@@ -271,10 +289,10 @@ class Predict(Module, Parameter):
             with settings.context(send_stream=None):
                 completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
 
-        return self._forward_postprocess(completions, signature, **kwargs)
+        return self._forward_postprocess(completions, signature, _trace_inputs=trace_inputs, **kwargs)
 
     async def aforward(self, **kwargs):
-        lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
+        lm, config, signature, demos, kwargs, trace_inputs = self._forward_preprocess(**kwargs)
 
         adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
         if self._should_stream():
@@ -284,7 +302,7 @@ class Predict(Module, Parameter):
             with settings.context(send_stream=None):
                 completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
 
-        return self._forward_postprocess(completions, signature, **kwargs)
+        return self._forward_postprocess(completions, signature, _trace_inputs=trace_inputs, **kwargs)
 
     def get_criteria(self, field):
         """Return copied effective criteria for an experimental decision output."""

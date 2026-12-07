@@ -353,15 +353,11 @@ def test_chat_adapter_format_exact_messages_with_history():
 
     expected_messages = [{"role": "system",
       "content": "Your input fields are:\n"
-                 "1. `history` (History): \n"
-                 "2. `question` (str):\n"
+                 "1. `question` (str):\n"
                  "Your output fields are:\n"
                  "1. `answer` (str):\n"
                  "All interactions will be structured in the following way, with the appropriate "
                  "values filled in.\n"
-                 "\n"
-                 "[[ ## history ## ]]\n"
-                 "{history}\n"
                  "\n"
                  "[[ ## question ## ]]\n"
                  "{question}\n"
@@ -425,6 +421,48 @@ def test_chat_adapter_format_exact_messages_with_list_value_for_string_input():
     assert messages == expected_messages
     expected_lm_kwargs = {}
     assert lm_kwargs == expected_lm_kwargs
+
+
+def test_chat_adapter_keeps_history_out_of_system_and_demos_in_declared_order():
+    class HistorySignature(dspy.Signature):
+        question: str = dspy.InputField()
+        context: str = dspy.InputField()
+        history: dspy.History = dspy.InputField()
+        answer: str = dspy.OutputField()
+
+    demos = [
+        # Old-format demo: it has every non-history field, but never stored a history value.
+        {"question": "First demo", "context": "First context", "answer": "First answer"},
+        {
+            "question": "Second demo",
+            "context": "Second context",
+            "history": dspy.History(messages=[{"question": "Earlier", "answer": "Earlier answer"}]),
+            "answer": "Second answer",
+        },
+        # Genuinely incomplete demo: it still gets the partial-example marker, in its original position.
+        {"question": "Third demo", "answer": "Third answer"},
+    ]
+    history = dspy.History(messages=[{"question": "Current history", "answer": "Current answer"}])
+
+    messages, _ = format_messages_and_lm_kwargs(
+        dspy.ChatAdapter(),
+        HistorySignature,
+        demos,
+        {"question": "Current question", "context": "Current context", "history": history},
+    )
+
+    assert "`history` (History)" not in messages[0]["content"]
+    assert "[[ ## history ## ]]" not in messages[0]["content"]
+    user_messages = [message["content"] for message in messages if message["role"] == "user"]
+    assert "[[ ## history ## ]]" not in "\n".join(user_messages)
+    assert user_messages[0] == "[[ ## question ## ]]\nFirst demo\n\n[[ ## context ## ]]\nFirst context"
+    assert user_messages[1] == "[[ ## question ## ]]\nSecond demo\n\n[[ ## context ## ]]\nSecond context"
+    assert user_messages[2].startswith(
+        "This is an example of the task, though some input or output fields are not supplied.\n\n"
+        "[[ ## question ## ]]\nThird demo"
+    )
+    assert user_messages[3].startswith("[[ ## question ## ]]\nCurrent history")
+    assert user_messages[4].startswith("[[ ## question ## ]]\nCurrent question")
 
 
 def test_chat_adapter_format_exact_messages_with_literal_output():
@@ -610,18 +648,14 @@ def test_chat_adapter_format_exact_messages_with_history_demo_pydantic_tools_and
 
     expected_messages = [{"role": "system",
       "content": 'Your input fields are:\n'
-                 '1. `history` (History): \n'
-                 '2. `image` (Image): \n'
-                 '3. `tools` (list[Tool]): \n'
-                 '4. `profile` (Profile): \n'
-                 '5. `question` (str):\n'
+                 '1. `image` (Image): \n'
+                 '2. `tools` (list[Tool]): \n'
+                 '3. `profile` (Profile): \n'
+                 '4. `question` (str):\n'
                  'Your output fields are:\n'
                  '1. `answer` (AnswerCard):\n'
                  'All interactions will be structured in the following way, with the appropriate '
                  'values filled in.\n'
-                 '\n'
-                 '[[ ## history ## ]]\n'
-                 '{history}\n'
                  '\n'
                  '[[ ## image ## ]]\n'
                  '{image}\n'
@@ -646,10 +680,7 @@ def test_chat_adapter_format_exact_messages_with_history_demo_pydantic_tools_and
                  '        Answer using all supplied context.'},
      {"role": "user",
       "content": [{"type": "text",
-                   "text": "This is an example of the task, though some input or output fields are not "
-                           "supplied.\n"
-                           "\n"
-                           "[[ ## image ## ]]\n"},
+                   "text": "[[ ## image ## ]]\n"},
                   {"type": "image_url", "image_url": {"url": "https://example.com/demo.png"}},
                   {"type": "text",
                    "text": '\n'
@@ -1568,8 +1599,7 @@ def test_chat_adapter_format_exact_messages_with_non_native_tool_history():
             "role": "system",
             "content": "Your input fields are:\n"
             "1. `question` (str): \n"
-            "2. `history` (History): \n"
-            "3. `tools` (list[Tool]):\n"
+                "2. `tools` (list[Tool]):\n"
             "Your output fields are:\n"
             "1. `next_thought` (str): \n"
             "2. `tool_calls` (ToolCalls): \n"
@@ -1580,9 +1610,6 @@ def test_chat_adapter_format_exact_messages_with_non_native_tool_history():
             "\n"
             "[[ ## question ## ]]\n"
             "{question}\n"
-            "\n"
-            "[[ ## history ## ]]\n"
-            "{history}\n"
             "\n"
             "[[ ## tools ## ]]\n"
             "{tools}\n"
@@ -2017,29 +2044,25 @@ def test_chat_adapter_format_exact_messages_kitchen_sink():
 
     expected_messages = [{"role": "system",
       "content": 'Your input fields are:\n'
-                 '1. `history` (History): \n'
-                 '2. `image` (Image): \n'
-                 '3. `audio` (Audio): \n'
-                 '4. `file` (File): \n'
-                 '5. `document` (Document): \n'
+                 '1. `image` (Image): \n'
+                 '2. `audio` (Audio): \n'
+                 '3. `file` (File): \n'
+                 '4. `document` (Document): \n'
                  '    Type description of Document: A document containing text content that can be '
                  'referenced and cited. Include the full text content and optionally a title for '
                  'proper referencing.\n'
-                 '6. `event` (Event): \n'
+                 '5. `event` (Event): \n'
                  '    Type description of Event: An event block.\n'
-                 '7. `tools` (list[Tool]): \n'
-                 '8. `profile` (Profile): \n'
-                 '9. `context` (str): \n'
-                 '10. `question` (str):\n'
+                 '6. `tools` (list[Tool]): \n'
+                 '7. `profile` (Profile): \n'
+                 '8. `context` (str): \n'
+                 '9. `question` (str):\n'
                  'Your output fields are:\n'
                  '1. `answer` (AnswerCard): \n'
                  "2. `verdict` (Literal['yes', 'no']): \n"
                  '3. `confidence` (float):\n'
                  'All interactions will be structured in the following way, with the appropriate '
                  'values filled in.\n'
-                 '\n'
-                 '[[ ## history ## ]]\n'
-                 '{history}\n'
                  '\n'
                  '[[ ## image ## ]]\n'
                  '{image}\n'
@@ -2086,10 +2109,7 @@ def test_chat_adapter_format_exact_messages_kitchen_sink():
                  '        Answer carefully using every available signal.'},
      {"role": "user",
       "content": [{"type": "text",
-                   "text": "This is an example of the task, though some input or output fields are not "
-                           "supplied.\n"
-                           "\n"
-                           "[[ ## image ## ]]\n"},
+                   "text": "[[ ## image ## ]]\n"},
                   {"type": "image_url", "image_url": {"url": "https://example.com/demo.png"}},
                   {"type": "text", "text": "\n\n[[ ## audio ## ]]\n"},
                   {"type": "input_audio", "input_audio": {"data": "REVNTw==", "format": "wav"}},
